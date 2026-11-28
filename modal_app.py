@@ -161,6 +161,25 @@ def _auth_ok(x_verify_auth: str) -> bool:
     return hmac.compare_digest(x_verify_auth, expected)
 
 
+def _s3_client():
+    """S3 client for the evidence bucket. S3_ENDPOINT_URL (optional) points
+    boto3 at an S3-compatible provider instead of AWS: Biometrical moved to
+    Neon Object Storage, which only supports path-style addressing
+    (https://neon.com/docs/storage/s3-compatibility). Unset = AWS as before."""
+    import boto3
+    from botocore.config import Config
+
+    endpoint = os.environ.get("S3_ENDPOINT_URL") or None
+    return boto3.client(
+        "s3",
+        region_name=os.environ.get("AWS_DEFAULT_REGION", "us-west-1"),
+        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+        endpoint_url=endpoint,
+        config=Config(s3={"addressing_style": "path"}) if endpoint else None,
+    )
+
+
 def _fetch_capped(s3_client, bucket: str, label: str, key: str, cap: int) -> bytes:
     """GET the object and enforce the size cap from the SAME response's
     ContentLength before reading the body — one round trip, no TOCTOU gap
@@ -216,17 +235,11 @@ def verify_face(payload: dict, x_verify_auth: str = Header(default="")):
 
     # Lazy imports — the cold-start cost lives here, not at module import,
     # so the auth check above runs immediately on warm invocations.
-    import boto3
     import cv2
     import numpy as np
     from deepface import DeepFace
 
-    s3 = boto3.client(
-        "s3",
-        region_name=os.environ.get("AWS_DEFAULT_REGION", "us-west-1"),
-        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
-    )
+    s3 = _s3_client()
 
     def decode(b: bytes) -> np.ndarray:
         arr = np.frombuffer(b, dtype=np.uint8)
@@ -385,19 +398,13 @@ def verify_signature(payload: dict, x_verify_auth: str = Header(default="")):
     if not bucket:
         raise HTTPException(status_code=500, detail="bucket not configured")
 
-    import boto3
 
     # Single source of truth: the canonical OSS signature engine. Modal and
     # the standalone FastAPI app at app/main.py both call the same function,
     # so the comparison algorithm cannot drift between deploy targets.
     from app.services.signature_engine import compare_signatures_b64
 
-    s3 = boto3.client(
-        "s3",
-        region_name=os.environ.get("AWS_DEFAULT_REGION", "us-west-1"),
-        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
-    )
+    s3 = _s3_client()
 
     # Single GET with an inline size cap — same rationale as verify_face.
     id_back_bytes = _fetch_capped(s3, bucket, "id_back_image", id_back_key, _MAX_IMAGE_BYTES)
@@ -510,17 +517,11 @@ def verify_liveness(payload: dict, x_verify_auth: str = Header(default="")):
 
     import tempfile
 
-    import boto3
     import cv2
     from deepface import DeepFace
     from app.services.biometrical_liveness_engine import analyze
 
-    s3 = boto3.client(
-        "s3",
-        region_name=os.environ.get("AWS_DEFAULT_REGION", "us-west-1"),
-        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
-    )
+    s3 = _s3_client()
 
     video_bytes = _fetch_capped(s3, bucket, "liveness_video", video_key, _MAX_VIDEO_BYTES)
 
